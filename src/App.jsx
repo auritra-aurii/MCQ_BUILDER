@@ -12,6 +12,8 @@ function bengaliToArabic(str) {
 function isContextHeader(line) {
   return /নিচের\s*(অনুচ্ছেদ|উদ্দীপক)/.test(line)
     || /অনুচ্ছেদটি\s*পড়[োে]\s+এবং/.test(line)
+    || /উদ্দীপকটি\s*পড়[এেো]?\s+এবং/.test(line)
+    || /উদ্দীপকটি\s*পড়[েো]/.test(line)
     || /পড়[োে]\s+এবং/.test(line)
     || /পড়ে\s+[০-৯\d]/.test(line)
     || /উদ্দীপকের\s*আলোকে/.test(line);
@@ -25,8 +27,8 @@ function isContextHeader(line) {
 function extractContextRange(line) {
   const bn = (s) => parseInt(bengaliToArabic(s));
 
-  // Range with dash: ৬৩-৬৫ or ৬৩–৬৫
-  const rangeMatch = line.match(/([০-৯\d]+)\s*[-–]\s*([০-৯\d]+)\s*নং/);
+  // Range with dash: ৬৩-৬৫ নং/নম্বর
+  const rangeMatch = line.match(/([০-৯\d]+)\s*[-–]\s*([০-৯\d]+)\s*(?:নং|নম্বর)/);
   if (rangeMatch) {
     const start = bn(rangeMatch[1]), end = bn(rangeMatch[2]);
     const s = new Set();
@@ -34,13 +36,13 @@ function extractContextRange(line) {
     return s;
   }
 
-  // Comma/ও separated list: "১০০ ও ১০১ নং" or "১৯, ২০ নং"
-  const listPattern = /([০-৯\d]+(?:\s*[,ও\s]+\s*[০-৯\d]+)*)\s*নং/g;
+  // Comma/ও separated list: "১০০ ও ১০১ নং/নম্বর" or "১৯, ২০ নং"
+  const listPattern = /([০-৯\d]+(?:\s*[,ও\s]+\s*[০-৯\d]+)*)\s*(?:নং|নম্বর)/g;
   const nums = new Set();
   let m;
   while ((m = listPattern.exec(line)) !== null) {
     const parts = m[1].split(/[\s,ও]+/).filter(Boolean);
-    parts.forEach(p => { const n = bn(p); if (!isNaN(n)) nums.add(n); });
+    parts.forEach(p => { const n = bn(p); if (!isNaN(n) && n > 0 && n < 10000) nums.add(n); });
   }
   if (nums.size > 0) return nums;
 
@@ -101,7 +103,7 @@ function parseMCQs(text) {
 
   // Pass 2 — for every line, split off anything that appears mid-line after option content.
   // This handles both context headers AND topic labels embedded after (ঘ) option text.
-  const ctxKeyword = /(নিচের\s*(?:অনুচ্ছেদ|উদ্দীপক)|অনুচ্ছেদটি\s*পড়|উদ্দীপকের\s*আলোকে)/;
+  const ctxKeyword = /(নিচের\s*(?:অনুচ্ছেদ|উদ্দীপক)|অনুচ্ছেদটি\s*পড়|উদ্দীপকটি\s*পড়|উদ্দীপকের\s*আলোকে)/;
   const splitLines = [];
   for (const rawLine of processed.split('\n')) {
     const line = rawLine.trim();
@@ -199,7 +201,21 @@ function parseMCQs(text) {
     // ── Context header ──────────────────────────────────────────────
     if (isContextHeader(line)) {
       flushCurrent();
-      activeContext = { header: cleanContextHeader(line), body: '', range: extractContextRange(line) };
+      // Passage body can be on the SAME line after ':' or on the NEXT lines.
+      // Check if there's Bengali sentence content after the trigger phrase ends.
+      // The trigger ends at the last ':' or '।' before Bengali prose begins.
+      let headerLine = line;
+      let inlineBody = '';
+      // Find if a colon is followed by a Bengali sentence (not just whitespace)
+      const colonIdx = line.lastIndexOf(':');
+      if (colonIdx > 0) {
+        const afterColon = line.slice(colonIdx + 1).trim();
+        if (afterColon && /^[\u0980-\u09FF]/.test(afterColon)) {
+          headerLine = line.slice(0, colonIdx + 1).trim();
+          inlineBody = afterColon;
+        }
+      }
+      activeContext = { header: cleanContextHeader(headerLine), body: inlineBody, range: extractContextRange(line) };
       inContextBody = true;
       continue;
     }
@@ -208,8 +224,9 @@ function parseMCQs(text) {
     if (inContextBody && activeContext) {
       if (isQuestionStart(line)) {
         inContextBody = false;
-        // fall through
+        // fall through to question handling
       } else {
+        // Any line while in context body goes to context, NOT topic/pendingContext
         activeContext.body += (activeContext.body ? '\n' : '') + line;
         continue;
       }
@@ -323,6 +340,10 @@ export default function App() {
   const handleParse = () => {
     const qs = parseMCQs(mcqText);
     if (qs.length === 0) { alert('No questions detected. Please check your format.'); return; }
+    // DEBUG: log questions around context range
+    qs.forEach(q => {
+      console.log(`Q${q.num} text:`, JSON.stringify(q.text?.slice(0,100)));
+    });
     setQuestions(qs);
     setStep(STEPS.PREVIEW);
   };
@@ -334,6 +355,14 @@ export default function App() {
     if (file.name.endsWith('.docx')) {
       const result = await mammoth.extractRawText({ arrayBuffer });
       setMcqText(result.value);
+      // DEBUG: show raw text in console
+      console.log('=== RAW MAMMOTH OUTPUT ===');
+      const lines = result.value.split('\n');
+      lines.forEach((l, i) => {
+        if (l.includes('উদ্দীপক') || l.includes('পড়ে') || l.includes('৫২') || l.includes('৫৩')) {
+          console.log(`Line ${i}: ${JSON.stringify(l)}`);
+        }
+      });
     } else {
       setMcqText(await file.text());
     }
